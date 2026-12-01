@@ -358,7 +358,7 @@ function render(){
     +row('ต้นทาง',j.origin||'—')
     +row('ปลายทาง',j.destination||'—')
     +row('ลูกค้า',j.customer||'—')
-    +(j.fuelAdvance?row('เบิกน้ำมันล่วงหน้า',j.fuelAdvance+(j.fuelAdvanceNote?(' · '+j.fuelAdvanceNote):'')):'')
+    +((j.fuelAdvance||j.fuelAdvance2)?row('เบิกน้ำมันล่วงหน้า',((j.fuelAdvance&&j.fuelAdvance2)?('ครั้งที่ 1: '+j.fuelAdvance+' · ครั้งที่ 2: '+j.fuelAdvance2):(j.fuelAdvance||j.fuelAdvance2))+(j.fuelAdvanceNote?(' · '+j.fuelAdvanceNote):'')):'')
     +'</div>';
   var steps='<div class="card"><div style="font-size:13px;font-weight:800;color:#16263a;margin-bottom:12px;">อัปเดตสถานะงาน</div>'
     +sbtn('pickupTime','① รับงาน / ออกเดินทาง',{lat:'pickupLat',lng:'pickupLng'})
