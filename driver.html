@@ -81,7 +81,44 @@ function fmtT(iso){if(!iso)return '';var m=String(iso).match(/T(\d{2}:\d{2})/);r
 function toast(msg){var t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(window._tt);window._tt=setTimeout(function(){t.classList.remove('show');},2200);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 
-function rpc(fn,args){return fetch(SUPABASE_URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:H,body:JSON.stringify(args)}).then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,data:d};});});}
+// v.2026-12-22: ใส่ timeout ทุกคำขอ (เดิมสัญญาณอ่อนแล้วปุ่มค้าง "กำลังบันทึก" ไม่จบ)
+function rpc(fn,args,ms){
+  var c=(typeof AbortController!=='undefined')?new AbortController():null;
+  var tm=c?setTimeout(function(){try{c.abort();}catch(e){}},ms||20000):null;
+  var done=function(){if(tm){clearTimeout(tm);tm=null;}};
+  return fetch(SUPABASE_URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:H,body:JSON.stringify(args),signal:c?c.signal:undefined})
+    .then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,data:d};});})
+    .then(function(v){done();return v;},function(e){done();throw e;});
+}
+
+// ===== คิวสถานะที่ยังส่งไม่ถึงออฟฟิศ (v.2026-12-22) =====
+// กดสถานะตอนไม่มีสัญญาณ → เก็บเวลาที่กดจริงไว้ในเครื่อง แล้วส่งซ้ำเองเมื่อมีสัญญาณ (เดิมขึ้นแค่ข้อความเตือนแล้วหาย)
+var Q_TIMES=['pickupTime','arrivalTime','completionTime','documentTime'];
+var qBusy=false, qDead=false;
+function qKey(){return 'lf_drvq_'+String(TOKEN).slice(0,24);}
+function qGet(){try{var o=JSON.parse(localStorage.getItem(qKey())||'null');return (o&&typeof o==='object'&&Object.keys(o).length)?o:null;}catch(e){return null;}}
+function qSet(o){try{if(o&&Object.keys(o).length)localStorage.setItem(qKey(),JSON.stringify(o));else localStorage.removeItem(qKey());}catch(e){}}
+function qAdd(patch){var o=qGet()||{};Object.assign(o,patch);qSet(o);qDead=false;}
+function qRetryable(st){return st>=500||st===408||st===429;}
+function qFlush(manual){
+  var o=qGet(); if(!o||qBusy||!TOKEN)return;
+  if(qDead&&!manual)return;
+  qBusy=true;
+  rpc('driver_update_progress',{_token:TOKEN,_patch:o}).then(function(r){
+    qBusy=false;
+    if(r.ok){var cur=qGet()||{};Object.keys(o).forEach(function(k){if(cur[k]===o[k])delete cur[k];});qSet(cur);qDead=false;toast('✓ ส่งสถานะที่ค้างไว้ให้ออฟฟิศแล้ว');if(JOB)render();return;}
+    if(!qRetryable(r.status)){qDead=true;if(JOB)render();}   // ระบบปฏิเสธ (เช่น ลิงก์หมดอายุ) → หยุดส่งซ้ำ แจ้งให้ติดต่อหัวหน้างาน
+    if(manual)toast('ยังส่งไม่ได้');
+  }).catch(function(){qBusy=false;if(manual)toast('ยังไม่มีสัญญาณ');});
+}
+function qBanner(){
+  var o=qGet(); if(!o)return '';
+  return '<div class="card" style="border-left:4px solid #f79009;background:#fffaeb;">'
+    +'<div style="font-size:14px;font-weight:800;color:#93370d;margin-bottom:5px;">⏳ ยังส่งสถานะไม่ถึงออฟฟิศ</div>'
+    +'<div style="font-size:13px;color:#7a2e0e;line-height:1.7;">'+(qDead?'ระบบไม่รับข้อมูล (ลิงก์อาจหมดอายุ) — โทรแจ้งหัวหน้างาน เวลาที่กดยังเก็บอยู่ในเครื่องนี้':'เก็บเวลาที่กดไว้ในเครื่องนี้แล้ว จะส่งให้เองเมื่อมีสัญญาณ — อย่าปิดหน้านี้และอย่าล้างประวัติเบราว์เซอร์')+'</div>'
+    +'<button class="btn" style="margin-top:10px;background:#f79009;color:#fff;" onclick="qFlush(true)">ลองส่งอีกครั้ง</button></div>';
+}
+try{window.addEventListener('online',function(){qFlush();});setInterval(function(){qFlush();},30000);}catch(e){}
 
 function getGeo(){return new Promise(function(res){if(!navigator.geolocation){res({});return;}navigator.geolocation.getCurrentPosition(function(p){res({lat:p.coords.latitude,lng:p.coords.longitude});},function(){res({});},{enableHighAccuracy:true,timeout:6000,maximumAge:30000});});}
 
@@ -167,8 +204,11 @@ function load(){
     NOTICES=Array.isArray(r.data.notices)?r.data.notices:[];
     // v.2026-08-28d: รถคันนี้มีกล่อง GPS ติดรถอยู่แล้ว → ไม่ต้องส่งซ้ำจากมือถือ (ซ่อนการ์ดไปเงียบ)
     if(r.data.gps===false){shareSupported=false;stopShare();}
-    render(); insLoad();
-  }).catch(function(){fail('เชื่อมต่อไม่ได้ — ตรวจอินเทอร์เน็ต');});
+    // สถานะที่ค้างในเครื่อง: ถ้าออฟฟิศลงเวลาช่องนั้นไปแล้ว ไม่ส่งทับ · ที่เหลือแสดงเป็น "รอส่ง" แล้วลองส่งทันที
+    var _q=qGet();
+    if(_q){Q_TIMES.forEach(function(k){if(JOB[k]&&_q[k]){delete _q[k];var b=k.replace(/Time$/,'');delete _q[b+'Lat'];delete _q[b+'Lng'];}});qSet(_q);Object.assign(JOB,_q);}
+    render(); insLoad(); qFlush();
+  }).catch(function(){failNet();});
 }
 function fail(msg){
   document.getElementById('hTitle').textContent='เปิดงานไม่ได้';
@@ -176,25 +216,37 @@ function fail(msg){
   document.getElementById('body').innerHTML='<div class="card" style="text-align:center;padding:30px 18px;"><div style="font-size:40px;margin-bottom:10px;">🔒</div><div style="font-size:15px;font-weight:700;color:#b42318;">'+esc(msg)+'</div><div class="muted" style="margin-top:8px;line-height:1.6;">ลิงก์งานนี้ใช้ได้เฉพาะงานเดียวและมีวันหมดอายุ<br/>ติดต่อหัวหน้างานเพื่อขอลิงก์ใหม่</div></div>';
 }
 
+function failNet(){
+  document.getElementById('hTitle').textContent='ยังเปิดงานไม่ได้';
+  document.getElementById('hSub').textContent='';
+  document.getElementById('body').innerHTML='<div class="card" style="text-align:center;padding:30px 18px;"><div style="font-size:40px;margin-bottom:10px;">📶</div><div style="font-size:15px;font-weight:700;color:#b54708;">ไม่มีสัญญาณอินเทอร์เน็ต</div><div class="muted" style="margin-top:8px;line-height:1.6;">ลิงก์งานยังใช้ได้ตามปกติ<br/>ขยับไปจุดที่มีสัญญาณ แล้วกดลองใหม่</div><button class="btn stepbtn" style="margin-top:14px;" onclick="this.disabled=true;this.textContent=\'กำลังลองใหม่…\';load()">ลองใหม่</button></div>';
+}
+
 function step(field,label,extra){
   var already=JOB[field];
   if(already){toast('บันทึกไว้แล้ว'); return;}
   var btn=document.getElementById('b_'+field);
   if(btn){btn.disabled=true;btn.innerHTML='กำลังบันทึก… <span class="spin"></span>';}
+  var patch={}; patch[field]=nowLocal();   // เวลาที่กดจริง (ไม่ใช่เวลาที่ส่งถึง)
   getGeo().then(function(g){
-    var patch={}; patch[field]=nowLocal();
     if(extra&&g.lat){patch[extra.lat]=g.lat;patch[extra.lng]=g.lng;}
-    rpc('driver_update_progress',{_token:TOKEN,_patch:patch}).then(function(r){
-      if(!r.ok){toast('บันทึกไม่สำเร็จ');if(btn){btn.disabled=false;btn.textContent=label;}return;}
-      Object.assign(JOB,patch); toast('✓ '+label+' แล้ว'); render();
+    var apply=function(msg){
+      Object.assign(JOB,patch); toast(msg); render();
       if(field==='pickupTime')startShare();
       if(field==='completionTime')stopShare();
-    }).catch(function(){toast('เชื่อมต่อไม่ได้');if(btn){btn.disabled=false;btn.textContent=label;}});
+    };
+    var keep=function(){qAdd(patch);apply('ไม่มีสัญญาณ — เก็บไว้ในเครื่องแล้ว จะส่งให้เอง');};
+    rpc('driver_update_progress',{_token:TOKEN,_patch:patch}).then(function(r){
+      if(r.ok){apply('✓ '+label+' แล้ว');return;}
+      if(qRetryable(r.status)){keep();return;}
+      toast('บันทึกไม่สำเร็จ');if(btn){btn.disabled=false;btn.textContent=label;}
+    }).catch(function(){keep();});
   });
 }
 function saveNote(){
   var v=document.getElementById('note').value;
-  rpc('driver_update_progress',{_token:TOKEN,_patch:{driverNote:v}}).then(function(r){toast(r.ok?'บันทึกหมายเหตุแล้ว':'บันทึกไม่สำเร็จ');if(r.ok)JOB.driverNote=v;});
+  rpc('driver_update_progress',{_token:TOKEN,_patch:{driverNote:v}}).then(function(r){toast(r.ok?'บันทึกหมายเหตุแล้ว':'บันทึกไม่สำเร็จ');if(r.ok)JOB.driverNote=v;})
+    .catch(function(){qAdd({driverNote:v});JOB.driverNote=v;toast('ไม่มีสัญญาณ — เก็บหมายเหตุไว้ในเครื่องแล้ว จะส่งให้เอง');render();});
 }
 
 // ===== ตรวจสภาพก่อนออกงาน โดย พขร. เอง (v.2026-09-28f) =====
@@ -371,12 +423,14 @@ function render(){
     +'<textarea id="note" placeholder="พิมพ์หมายเหตุ (ถ้ามี)…">'+esc(j.driverNote||'')+'</textarea>'
     +'<button class="btn stepbtn" style="margin-top:10px;background:#475467;" onclick="saveNote()">บันทึกหมายเหตุ</button></div>';
   var ins=j.completionTime?'':'<div class="card" id="insBox" style="display:none;"></div>';   // ส่งของเสร็จแล้ว ไม่ต้องตรวจ
-  document.getElementById('body').innerHTML=noticeCards()+info+ins+steps+share+note+'<div class="muted" style="text-align:center;padding:6px 0 24px;">🔒 ลิงก์นี้เข้าถึงได้เฉพาะงานนี้งานเดียว</div>';
+  document.getElementById('body').innerHTML=noticeCards()+qBanner()+info+ins+steps+share+note+'<div class="muted" style="text-align:center;padding:6px 0 24px;">🔒 ลิงก์นี้เข้าถึงได้เฉพาะงานนี้งานเดียว</div>';
   renderShare(); startShare(); renderIns();
 }
 function row(k,v){return '<div class="row"><span class="k">'+esc(k)+'</span><span class="v">'+esc(v)+'</span></div>';}
 function sbtn(field,label,extra){
   var done=JOB[field];
+  var _pq=qGet();
+  if(done&&_pq&&_pq[field])return '<button class="btn stepdone" disabled style="background:#fffaeb;color:#93370d;border-color:#fedf89;">⏳ '+esc(label.replace(/^[①②③④]\s*/,''))+esc(fmtT(done))+' · รอส่ง</button>';
   if(done)return '<button class="btn stepdone" disabled>✓ '+esc(label.replace(/^[①②③④]\s*/,''))+esc(fmtT(done))+'</button>';
   return '<button class="btn stepbtn" id="b_'+field+'" onclick="step(\''+field+'\',\''+esc(label)+'\','+(extra?'{lat:\''+extra.lat+'\',lng:\''+extra.lng+'\'}':'null')+')">'+esc(label)+'</button>';
 }
