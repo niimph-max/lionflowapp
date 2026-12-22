@@ -37,6 +37,7 @@
     <div id="hTitle" style="font-size:21px;font-weight:800;margin-top:10px;">กำลังโหลด… <span class="spin"></span></div>
     <div id="hPill"></div>
   </div>
+  <div id="lfNote" style="display:none;margin:12px 12px 0;padding:9px 13px;border-radius:10px;background:#fffaeb;border:1px solid #fedf89;color:#93370d;font-size:13px;line-height:1.5;"></div>
   <div id="body"></div>
 </div>
 
@@ -53,28 +54,55 @@ var LF_ENV=(function(){try{var p=new URLSearchParams(location.search).get('env')
 var SB=LF_ENVS[LF_ENV];
 var TOKEN=new URLSearchParams(location.search).get('t')||'';
 var THM=['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
-var MAP=null, TIMER=null;
+var MAP=null, TIMER=null, LOADED=false, BUSY=false, LAST=0, DONE=false;
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 function thDate(iso){var m=String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/);return m?((+m[3])+' '+THM[(+m[2])-1]+' '+((+m[1])+543)):'';}
 function thDT(v){if(!v)return '';var s=String(v);var t=s.match(/T(\d{2}:\d{2})/);var d=thDate(s);return d+(t?(' · '+t[1]+' น.'):'');}
-function hhmm(iso){try{var d=new Date(iso);var p=function(n){return String(n).padStart(2,'0');};return p(d.getHours())+':'+p(d.getMinutes());}catch(e){return '';}}
+function hhmm(iso){try{var d=new Date(iso);if(isNaN(d.getTime()))return '';var p=function(n){return String(n).padStart(2,'0');};return p(d.getHours())+':'+p(d.getMinutes());}catch(e){return '';}}
 
+// v.2026-12-22: โหลดพลาด (เน็ตหลุด/ระบบไม่ตอบ) ไม่ล้างหน้าทิ้งอีก — คงข้อมูลล่าสุดไว้ ขึ้นแถบแจ้ง แล้วลองใหม่เองทุก 30 วิ
+// เดิม: รีเฟรชพลาดครั้งเดียว หน้ากลายเป็นข้อความ error และหยุดอัปเดต
+function setNote(msg){var n=document.getElementById('lfNote');if(!n)return;n.textContent=msg||'';n.style.display=msg?'':'none';}
+function retryLater(ms){clearTimeout(TIMER);TIMER=setTimeout(load,ms);}
+function soft(){   // ปัญหาชั่วคราว
+  if(LOADED){setNote('อัปเดตล่าสุดไม่สำเร็จ (สัญญาณอินเทอร์เน็ตอาจไม่ดี) — กำลังลองใหม่อัตโนมัติ');retryLater(30000);}
+  else{failNet();retryLater(15000);}
+}
 function load(){
   if(!TOKEN){fail('ลิงก์ไม่ถูกต้อง');return;}
-  fetch(SB.url+'/rest/v1/rpc/customer_track_job',{method:'POST',headers:{'apikey':SB.key,'Authorization':'Bearer '+SB.key,'Content-Type':'application/json'},body:JSON.stringify({_token:TOKEN})})
-    .then(function(r){return r.json().then(function(d){return {ok:r.ok,data:d};});})
+  if(BUSY)return;
+  BUSY=true;LAST=Date.now();
+  var c=(typeof AbortController!=='undefined')?new AbortController():null;
+  var tm=c?setTimeout(function(){try{c.abort();}catch(e){}},20000):null;
+  var end=function(){BUSY=false;if(tm){clearTimeout(tm);tm=null;}};
+  fetch(SB.url+'/rest/v1/rpc/customer_track_job',{method:'POST',headers:{'apikey':SB.key,'Authorization':'Bearer '+SB.key,'Content-Type':'application/json'},body:JSON.stringify({_token:TOKEN}),signal:c?c.signal:undefined})
+    .then(function(r){return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};});})
     .then(function(r){
-      if(!r.ok){var m=(r.data&&r.data.message)||'';fail(/expired|invalid/i.test(m)?'ลิงก์นี้หมดอายุหรือถูกยกเลิกแล้ว':(/not found/i.test(m)?'ไม่พบข้อมูลการขนส่งนี้':'เปิดข้อมูลไม่ได้ในขณะนี้'));return;}
+      end();
+      if(!r.ok){
+        if(r.status>=500||r.status===408||r.status===429){soft();return;}
+        var m=(r.data&&r.data.message)||'';setNote('');clearTimeout(TIMER);DONE=true;
+        fail(/expired|invalid/i.test(m)?'ลิงก์นี้หมดอายุหรือถูกยกเลิกแล้ว':(/not found/i.test(m)?'ไม่พบข้อมูลการขนส่งนี้':'เปิดข้อมูลไม่ได้ในขณะนี้'));return;}
+      setNote('');LOADED=true;
       render(r.data||{});
-    }).catch(function(){fail('เชื่อมต่อไม่ได้ — ตรวจอินเทอร์เน็ตแล้วลองใหม่');});
+    }).catch(function(){end();soft();});
 }
+function failNet(){
+  document.getElementById('hTitle').textContent='ติดตามการขนส่ง';
+  document.getElementById('hPill').innerHTML='';
+  document.getElementById('body').innerHTML='<div class="card" style="text-align:center;padding:28px 16px;"><div style="font-size:15px;font-weight:700;color:#b54708;">เชื่อมต่อไม่ได้ในขณะนี้</div><div class="muted" style="margin-top:8px;line-height:1.6;">ลิงก์ยังใช้ได้ตามปกติ · ระบบจะลองใหม่ให้เอง<br/>หรือตรวจอินเทอร์เน็ตแล้วกดปุ่มด้านล่าง</div><a class="btn" style="background:#16263a;color:#fff;margin-top:14px;cursor:pointer;" onclick="load()">ลองใหม่</a></div>';
+}
+// กลับมาเปิดแท็บ/ปลดล็อกจอ → อัปเดตทันที (มือถือพักตัวจับเวลาตอนพับจอ)
+try{document.addEventListener('visibilitychange',function(){if(!document.hidden&&!DONE&&Date.now()-LAST>15000)load();});
+  window.addEventListener('online',function(){if(!DONE)load();});}catch(e){}
 function fail(msg){
   document.getElementById('hTitle').textContent='ติดตามการขนส่ง';
   document.getElementById('hPill').innerHTML='';
   document.getElementById('body').innerHTML='<div class="card" style="text-align:center;padding:28px 16px;"><div style="font-size:15px;font-weight:700;color:#b42318;">'+esc(msg)+'</div><div class="muted" style="margin-top:8px;">ติดต่อผู้ให้บริการขนส่งเพื่อขอลิงก์ใหม่</div></div>';
 }
 function render(d){
+  if(MAP){try{MAP.remove();}catch(e){}MAP=null;}
   var co=d.company||{}, j=d.job||{}, pos=d.pos||null;
   document.getElementById('co').innerHTML=(co.logo?('<img src="'+esc(co.logo)+'" alt="">'):'')
     +'<div><div style="font-size:15px;font-weight:700;">'+esc(co.name||'')+'</div><div style="font-size:12px;color:#E8A33D;font-weight:700;">ติดตามการขนส่ง</div></div>';
@@ -97,7 +125,7 @@ function render(d){
     +'<div class="row"><span class="k">วันที่</span><span>'+esc(thDate(j.date))+'</span></div></div>';
 
   if(pos&&!cancelled){
-    h+='<div class="card"><div id="map"></div><div class="muted" style="margin-top:7px;">ตำแหน่งรถโดยประมาณ · อัปเดต '+esc(hhmm(pos.ts))+' น.</div></div>';
+    h+='<div class="card"><div id="map"></div><div class="muted" style="margin-top:7px;">ตำแหน่งรถโดยประมาณ'+(hhmm(pos.ts)?(' · อัปเดต '+esc(hhmm(pos.ts))+' น.'):'')+'</div></div>';
   }
 
   var steps=[['จ่ายงาน',j.dispatchTime||(j.date?j.date:'')],['รับสินค้า / ออกเดินทาง',j.pickupTime],['ถึงปลายทาง',j.arrivalTime],['ส่งสำเร็จ',j.completionTime]];
@@ -117,12 +145,13 @@ function render(d){
   document.getElementById('body').innerHTML=h;
 
   if(pos&&!cancelled&&window.L){
-    try{MAP=L.map('map',{zoomControl:false,attributionControl:false,dragging:true,scrollWheelZoom:false}).setView([pos.lat,pos.lng],11);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:13}).addTo(MAP);
+    try{MAP=L.map('map',{zoomControl:false,attributionControl:true,dragging:true,scrollWheelZoom:false}).setView([pos.lat,pos.lng],11);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:13,attribution:'© OpenStreetMap'}).addTo(MAP);try{MAP.attributionControl.setPrefix(false);}catch(e){}
       L.circle([pos.lat,pos.lng],{radius:1500,color:'#2f6fb0',weight:2,fillColor:'#2f6fb0',fillOpacity:.18}).addTo(MAP);}catch(e){}
   }
   clearTimeout(TIMER);
-  if(!j.completionTime&&!cancelled)TIMER=setTimeout(function(){if(MAP){try{MAP.remove();}catch(e){}MAP=null;}load();},60000);
+  DONE=!!(j.completionTime||cancelled);
+  if(!DONE)TIMER=setTimeout(load,60000);
 }
 load();
 </script>
